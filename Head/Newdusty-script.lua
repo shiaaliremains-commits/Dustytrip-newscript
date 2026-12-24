@@ -38,6 +38,7 @@ local Assets = {
         Player = "rbxassetid://7743875962",
         Farm = "rbxassetid://7743872071",
         Whitelist = "rbxassetid://7734056411",
+        Teleport = "rbxassetid://7733992789",
         Misc = "rbxassetid://7734058803",
         Atmosphere = "rbxassetid://7733746880",
         Credits = "rbxassetid://7733964719",
@@ -143,6 +144,11 @@ local RareItems = safeRequire(Tables:FindFirstChild("RareItems")) or {}
 local CameraFolder = Modules:FindFirstChild("Camera")
 local CutsceneState = safeRequire(CameraFolder and CameraFolder:FindFirstChild("CutsceneState"))
 
+local TerrainShared = Modules:FindFirstChild("TerrainShared")
+local TerrainConstants = safeRequire(TerrainShared and TerrainShared:FindFirstChild("Constants"))
+local RoadPath = safeRequire(TerrainShared and TerrainShared:FindFirstChild("Classes") and TerrainShared.Classes:FindFirstChild("Path") and TerrainShared.Classes.Path:FindFirstChild("RoadPath"))
+local WorldSampler = safeRequire(TerrainShared and TerrainShared:FindFirstChild("Classes") and TerrainShared.Classes:FindFirstChild("Nav") and TerrainShared.Classes.Nav:FindFirstChild("WorldSampler"))
+
 local CarQOL = Modules:FindFirstChild("CarQOLController")
 local CarShared = CarQOL and CarQOL:FindFirstChild("Shared")
 local CarUtil = safeRequire(CarShared and CarShared:FindFirstChild("CarUtil"))
@@ -212,6 +218,8 @@ local State = {
     FastMelee = false,
     EggRapidAmmo = false,
     EggAutoGround = false,
+    EggAutoFarm = false,
+    EggFarmReturn = true,
     InfStamina = false,
     AntiCold = false,
     WalkSpeedBonus = 0,
@@ -225,7 +233,6 @@ local State = {
     AutoCaps = false,
     AutoCollectables = false,
     BringCount = 5,
-    PreloadDistance = 2500,
     CarBoost = false,
     CarBoostPower = 140,
     CarTuneBoost = false,
@@ -250,7 +257,7 @@ local function SaveConfig()
 
     local dataToSave = {}
     for key, val in pairs(State) do
-        if key ~= "DiagnosticTest" then
+        if key ~= "DiagnosticTest" and key ~= "EggAutoFarm" then
             dataToSave[key] = val
         end
     end
@@ -278,7 +285,7 @@ local function LoadConfig()
             end)
             if decOk and type(decoded) == "table" then
                 for k, v in pairs(decoded) do
-                    if State[k] ~= nil and k ~= "DiagnosticTest" then
+                    if State[k] ~= nil and k ~= "DiagnosticTest" and k ~= "EggAutoFarm" then
                         State[k] = v
                     end
                 end
@@ -2308,9 +2315,16 @@ local function bringMultipleByFilter(predicate, maxCount, title, onBroughtEach, 
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- FORWARD TERRAIN & BUILDING STREAM PRELOADER
+-- CONTINUOUS GOLDEN EGG LAUNCHER AUTO FARM (TERRAIN SYNC + CHUNK WAIT)
 -- ═══════════════════════════════════════════════════════════════
-local isPreloading = false
+local EggFarmToggle = nil
+local EggFarmStatusPara = nil
+
+local function setEggFarmStatus(txt)
+    if EggFarmStatusPara then
+        EggFarmStatusPara:Set("Egg Farm Status", txt)
+    end
+end
 
 local function findGoldenEggInWorkspace()
     for _, obj in ipairs(workspace:GetDescendants()) do
@@ -2324,57 +2338,178 @@ local function findGoldenEggInWorkspace()
     return nil, nil
 end
 
-local function PreloadForwardChunks(dist)
-    if isPreloading then
-        MetanHub:Notify("STREAM", "Already preloading...", 1.5)
-        return
+local function fetchWorldSampler()
+    local ts = Services.ReplicatedStorage:FindFirstChild("TerrainSync")
+    local tsd = ts and ts:FindFirstChild("TerrainSyncData")
+    if not (tsd and WorldSampler and RoadPath) then return nil end
+
+    local ok, packet = pcall(function() return tsd:InvokeServer() end)
+    if not (ok and type(packet) == "table" and packet.version == 1 and type(packet.config) == "table") then
+        return nil
     end
-    local _, _, hrp = getChar()
-    if not hrp then return end
-
-    isPreloading = true
-    MetanHub:Notify("STREAM", "Preloading terrain & buildings...", 2.5)
-
-    -- Boost TerrainMeshStreamer render distance attribute to maximum
-    local meshFolder = workspace:FindFirstChild("TerrainMeshChunks")
-    if meshFolder then
-        pcall(function()
-            meshFolder:SetAttribute("RenderDistance", 4)
-        end)
+    if TerrainConstants and TerrainConstants.Rebind then
+        pcall(TerrainConstants.Rebind, packet.config)
     end
+    pcall(RoadPath.Configure, packet.config)
+    local sOk, sampler = pcall(WorldSampler.newFromSnapshot, packet)
+    return sOk and sampler or nil
+end
 
-    local startPos = hrp.Position
-    local look = CurrentCamera.CFrame.LookVector
-    local flatDir = Vector3.new(look.X, 0, look.Z)
-    flatDir = flatDir.Magnitude > 0.05 and flatDir.Unit or Vector3.new(0, 0, -1)
+local function waitForChunkReady(targetPos, rayParams)
+    local lastSpawnTime = os.clock()
+    local spawnConn = workspace.DescendantAdded:Connect(function()
+        lastSpawnTime = os.clock()
+    end)
 
-    task.spawn(function()
-        local total = dist or State.PreloadDistance or 2500
-        local step = 320
-        local count = 0
+    local startWait = os.clock()
+    while IsAlive and State.EggAutoFarm do
+        local elapsed = os.clock() - startWait
+        if elapsed >= 3.5 then break end
 
-        for d = 250, total, step do
-            if not IsAlive then break end
-            local point = startPos + flatDir * d
-            pcall(function()
-                LocalPlayer:RequestStreamAroundAsync(point, 1.5)
-            end)
-            count += 1
-            task.wait(0.06)
+        local meshFolder = workspace:FindFirstChild("TerrainMeshChunks")
+        local meshReady = true
+        if meshFolder then
+            local missing = meshFolder:GetAttribute("Missing") or 0
+            local inflight = meshFolder:GetAttribute("Inflight") or 0
+            meshReady = (missing == 0 and inflight == 0)
+        else
+            -- Voxel terrain mode: ensure ground exists beneath us
+            local hit = workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 120, targetPos.Z), Vector3.new(0, -350, 0), rayParams)
+            meshReady = (hit ~= nil)
         end
 
-        isPreloading = false
-        task.defer(function()
-            task.wait(0.3)
-            refreshEsp()
-            local egg = findGoldenEggInWorkspace()
-            if egg then
-                MetanHub:Notify("EGG SCAN", "Golden Egg Launcher is loaded!", 4.0)
-            else
-                MetanHub:Notify("STREAM", string.format("Preloaded %d chunks ahead.", count), 2.5)
-            end
-        end)
+        local idleTime = os.clock() - lastSpawnTime
+        if meshReady and elapsed >= 0.45 and idleTime >= 0.30 then
+            break
+        end
+
+        -- Early exit immediately if Golden Egg Launcher appears during wait
+        if findGoldenEggInWorkspace() then
+            break
+        end
+
+        task.wait(0.1)
+    end
+
+    spawnConn:Disconnect()
+end
+
+local function RunGoldenEggAutoFarm()
+    local char, hum, hrp = getChar()
+    if not (char and hum and hrp) then
+        State.EggAutoFarm = false
+        if EggFarmToggle then EggFarmToggle:Set(false, true) end
+        setEggFarmStatus("Done: Not Found (No character)")
+        MetanHub:Notify("EGG FARM", "Done: Not Found (No character)", 3.0)
+        return
+    end
+
+    setEggFarmStatus("Checking loaded area...")
+
+    -- 1. Check currently loaded workspace first
+    local foundObj, foundPart = findGoldenEggInWorkspace()
+    if foundObj and foundPart then
+        if not isPartInCarOrLocked(foundObj) then
+            bringObject(foundObj)
+        else
+            hrp.CFrame = foundPart.CFrame + Vector3.new(0, 4, 0)
+        end
+        State.EggAutoFarm = false
+        if EggFarmToggle then EggFarmToggle:Set(false, true) end
+        setEggFarmStatus("Done: FOUND! Golden Egg Launcher")
+        MetanHub:Notify("EGG FARM", "Done: FOUND! Golden Egg Launcher", 5.0)
+        print("[EGG FARM] Done: FOUND at", foundPart.Position)
+        return
+    end
+
+    -- 2. Get exact Road Sampler from server (TerrainSyncData)
+    setEggFarmStatus("Syncing road path...")
+    local sampler = fetchWorldSampler()
+    local startCF = hrp.CFrame
+    local wasAnchored = hrp.Anchored
+    local currentMeter = sampler and sampler:NearestRoadMeter(startCF.Position.X, startCF.Position.Z) or (-startCF.Position.Z)
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = { char }
+
+    local caughtObj = nil
+    local eggCatchConn = workspace.DescendantAdded:Connect(function(d)
+        if d:IsA("Model") and d.Name == "Golden Egg Launcher" then
+            caughtObj = d
+        end
     end)
+
+    MetanHub:Notify("EGG FARM", "Continuous road search started...", 2.5)
+
+    -- 3. Continuous infinite loop until FOUND or user turns OFF
+    while IsAlive and State.EggAutoFarm do
+        currentMeter += 350
+
+        local targetX, targetY, targetZ
+        if sampler then
+            local roadCF = sampler:RoadCFrameAt(currentMeter)
+            targetX = roadCF.Position.X
+            targetZ = roadCF.Position.Z
+            targetY = sampler:GetGroundHeight(targetX, targetZ) + 18
+        else
+            targetX = startCF.Position.X
+            targetZ = -currentMeter
+            targetY = startCF.Position.Y + 25
+        end
+
+        local targetVec = Vector3.new(targetX, targetY, targetZ)
+        setEggFarmStatus(string.format("Streaming chunk at %dm...", math.floor(currentMeter)))
+
+        pcall(function() LocalPlayer:RequestStreamAroundAsync(targetVec) end)
+
+        if hrp and hrp.Parent then
+            hrp.Anchored = true
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(targetVec)
+        end
+
+        waitForChunkReady(targetVec, rayParams)
+
+        local obj, part = findGoldenEggInWorkspace()
+        if not obj and caughtObj and caughtObj.Parent then
+            obj = caughtObj
+            part = obj.PrimaryPart or obj:FindFirstChild("Handle") or obj:FindFirstChildWhichIsA("BasePart", true)
+        end
+
+        if obj and part then
+            eggCatchConn:Disconnect()
+            if hrp and hrp.Parent then
+                hrp.Anchored = false
+                hrp.CFrame = part.CFrame + Vector3.new(0, 4, 0)
+            end
+            task.wait(0.2)
+            pcall(bringObject, obj)
+            State.EggAutoFarm = false
+            if EggFarmToggle then EggFarmToggle:Set(false, true) end
+            setEggFarmStatus(string.format("Done: FOUND at %dm!", math.floor(currentMeter)))
+            MetanHub:Notify("EGG FARM", "Done: FOUND! Golden Egg Launcher", 5.0)
+            print("[EGG FARM] Done: FOUND at", currentMeter, "m", part.Position)
+            return
+        end
+    end
+
+    -- 4. User manually turned OFF before finding it
+    eggCatchConn:Disconnect()
+
+    if hrp and hrp.Parent then
+        if State.EggFarmReturn then
+            hrp.CFrame = startCF
+        end
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.Anchored = wasAnchored
+    end
+
+    State.EggAutoFarm = false
+    if EggFarmToggle then EggFarmToggle:Set(false, true) end
+    setEggFarmStatus(string.format("Done: Not Found (Stopped at %dm)", math.floor(currentMeter)))
+    MetanHub:Notify("EGG FARM", "Done: Not Found", 3.5)
+    print("[EGG FARM] Done: Not Found (Stopped at", math.floor(currentMeter), "m)")
 end
 
 -- ═══════════════════════════════════════════════════════════════
@@ -2900,7 +3035,7 @@ local function stepCarBoost(dt)
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- BACKGROUND LOOPS
+-- BACKGROUND LOOPS (COMBAT, ANTI-BLIZZARD, ESP, AUTO-EAT, ETC.)
 -- ═══════════════════════════════════════════════════════════════
 task.spawn(function()
     while IsAlive and ScreenGui.Parent do
@@ -3100,6 +3235,8 @@ local function RunDiagnosticTest()
     addLine(MeleeTable and "OK" or "FAIL", "Table: MeleeTable", MeleeTable and "Loaded" or "Missing")
     addLine(CarUtil and "OK" or "FAIL", "Module: CarUtil", CarUtil and "Loaded" or "Missing")
     addLine(CarStats and "OK" or "FAIL", "Module: CarStats", CarStats and "Loaded" or "Missing")
+    addLine(RoadPath and "OK" or "WARN", "Module: RoadPath", RoadPath and "Loaded" or "Missing")
+    addLine(WorldSampler and "OK" or "WARN", "Module: WorldSampler", WorldSampler and "Loaded" or "Missing")
     addLine(CutsceneState and "OK" or "WARN", "CutsceneState", CutsceneState and "Loaded" or "Missing")
 
     local char, hum, hrp = getChar()
@@ -3128,11 +3265,11 @@ local function RunDiagnosticTest()
 
     local featureList = {
         "GunKillAura", "MeleeKillAura", "SmartBossCheck", "NoRecoil", "InfiniteAmmo",
-        "RapidFire", "FastMelee", "EggRapidAmmo", "EggAutoGround", "PreloadDistance",
-        "InfStamina", "AntiCold", "WalkSpeedBonus", "Fly", "Noclip", "InfJump",
-        "AutoEat", "AutoRevive", "AntiAFK", "AutoCaps", "AutoCollectables",
-        "BringCount", "CarBoost", "CarTuneBoost", "EspEnemies", "EspRare",
-        "EspGuns", "EspCars", "EspCaps", "Fullbright", "NoFog"
+        "RapidFire", "FastMelee", "EggRapidAmmo", "EggAutoGround", "EggAutoFarm",
+        "EggFarmReturn", "InfStamina", "AntiCold", "WalkSpeedBonus",
+        "Fly", "Noclip", "InfJump", "AutoEat", "AutoRevive", "AntiAFK",
+        "AutoCaps", "AutoCollectables", "BringCount", "CarBoost", "CarTuneBoost",
+        "EspEnemies", "EspRare", "EspGuns", "EspCars", "EspCaps", "Fullbright", "NoFog"
     }
     for _, key in ipairs(featureList) do
         addLine("STATUS", "Feature: " .. key, tostring(State[key]))
@@ -3173,10 +3310,13 @@ local function CleanupAll()
         pcall(applyAtmosphere)
     end
 
-    local _, hum = getChar()
+    local _, hum, hrp = getChar()
     if hum then
         hum:SetAttribute("Energized", nil)
         hum:SetAttribute("TempSpeed", nil)
+    end
+    if hrp then
+        hrp.Anchored = false
     end
 
     local vig = PlayerGui:FindFirstChild("FreezeMeterVignette")
@@ -3210,6 +3350,7 @@ local VehicleTab = MetanHub:CreateTab("Vehicle", Assets.Tabs.Misc)
 local PlayerTab = MetanHub:CreateTab("Player", Assets.Tabs.Player)
 local FarmTab = MetanHub:CreateTab("Farm", Assets.Tabs.Farm)
 local VisualsTab = MetanHub:CreateTab("Visuals", Assets.Tabs.Visuals)
+local TeleportTab = MetanHub:CreateTab("Teleport", Assets.Tabs.Teleport)
 local AtmosphereTab = MetanHub:CreateTab("Atmosphere", Assets.Tabs.Atmosphere)
 local MiscTab = MetanHub:CreateTab("Misc", Assets.Tabs.Misc)
 local CreditsTab = MetanHub:CreateTab("Credits", Assets.Tabs.Credits)
@@ -3219,7 +3360,7 @@ local function bindToggle(tab, label, key, onChange)
         State[key] = val
         diagLog(key .. " = " .. tostring(val))
         if onChange then onChange(val) end
-        if State.AutoSaveConfig and key ~= "DiagnosticTest" then
+        if State.AutoSaveConfig and key ~= "EggAutoFarm" and key ~= "DiagnosticTest" then
             SaveConfig()
         end
     end)
@@ -3277,7 +3418,7 @@ CombatTab:CreateButton("Bring Golden Egg Launcher", function()
     if obj and bringObject(obj) then
         MetanHub:Notify("EGG LAUNCHER", "Brought Golden Egg Launcher.", 2.5)
     else
-        MetanHub:Notify("EGG LAUNCHER", "Not found in loaded area.", 2.5)
+        MetanHub:Notify("EGG LAUNCHER", "Not found / anchored.", 2.5)
     end
 end)
 
@@ -3361,19 +3502,24 @@ PlayerTab:CreateButton("Use Nearby Syringe", function()
 end)
 
 -- FARM TAB
-FarmTab:CreateSection("Preload & Stream Chunks Ahead", Assets.Sections.Protection)
-bindSlider(FarmTab, "Stream Distance (Studs Ahead)", "PreloadDistance", 500, 5000)
-FarmTab:CreateButton("Preload Chunks & Buildings Ahead", function()
-    PreloadForwardChunks(State.PreloadDistance)
+FarmTab:CreateSection("Golden Egg Launcher Auto Farm", Assets.Sections.Troll)
+EggFarmStatusPara = FarmTab:CreateParagraph("Egg Farm Status", "Idle. Toggle ON to continuously follow road until found or stopped.")
+EggFarmToggle = bindToggle(FarmTab, "Auto Farm Golden Egg Launcher (Continuous)", "EggAutoFarm", function(on)
+    if on then
+        task.spawn(RunGoldenEggAutoFarm)
+    end
 end)
-FarmTab:CreateButton("Quick Scan for Golden Egg Launcher", function()
+bindToggle(FarmTab, "Return to Start on Manual Stop", "EggFarmReturn")
+FarmTab:CreateButton("Quick Scan Loaded Map Now", function()
     local obj, part = findGoldenEggInWorkspace()
     if obj and part then
-        MetanHub:Notify("EGG SCAN", "Done: FOUND! Golden Egg Launcher", 4.0)
-        print("[EGG SCAN] Done: FOUND at", part.Position)
+        setEggFarmStatus("Done: FOUND! Golden Egg Launcher")
+        MetanHub:Notify("EGG FARM", "Done: FOUND! Golden Egg Launcher", 4.0)
+        print("[EGG FARM] Done: FOUND at", part.Position)
     else
-        MetanHub:Notify("EGG SCAN", "Done: Not Found (Use Preload ahead)", 3.0)
-        print("[EGG SCAN] Done: Not Found")
+        setEggFarmStatus("Done: Not Found (Loaded area)")
+        MetanHub:Notify("EGG FARM", "Done: Not Found", 3.5)
+        print("[EGG FARM] Done: Not Found")
     end
 end)
 
@@ -3419,6 +3565,79 @@ bindToggle(VisualsTab, "ESP Cars (High Offset)", "EspCars", function(on)
 end)
 bindToggle(VisualsTab, "ESP BottleCaps", "EspCaps", function(on)
     if not on then clearEsp("Cap") else espDirty = true; refreshEsp() end
+end)
+
+-- TELEPORT TAB
+TeleportTab:CreateSection("Locations & Objects", Assets.Tabs.Teleport)
+TeleportTab:CreateButton("TP to Nearest Car", function()
+    local _, _, hrp = getChar()
+    local car = findNearestCar()
+    if hrp and car then
+        hrp.CFrame = car:GetPivot() + Vector3.new(0, 6, 0)
+        MetanHub:Notify("TELEPORT", "Teleported to Car.", 2.0)
+    else
+        MetanHub:Notify("TELEPORT", "No Car found.", 2.0)
+    end
+end)
+TeleportTab:CreateButton("TP to Golden Egg Launcher", function()
+    local _, _, hrp = getChar()
+    if not hrp then return end
+    local obj, part = findGoldenEggInWorkspace()
+    if obj and part then
+        hrp.CFrame = part.CFrame + Vector3.new(0, 4, 0)
+        MetanHub:Notify("TELEPORT", "Teleported to Egg Launcher.", 2.0)
+    else
+        MetanHub:Notify("TELEPORT", "Golden Egg Launcher not found.", 2.0)
+    end
+end)
+TeleportTab:CreateButton("TP to Nearest Rare Item", function()
+    local _, _, hrp = getChar()
+    if not hrp then return end
+    local best, bestD = nil, math.huge
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Model") and RareSet[obj.Name] and not ExcludedPropNames[obj.Name] then
+            local d = (obj:GetPivot().Position - hrp.Position).Magnitude
+            if d < bestD then bestD = d; best = obj end
+        end
+    end
+    if best then
+        hrp.CFrame = best:GetPivot() + Vector3.new(0, 4, 0)
+        MetanHub:Notify("TELEPORT", "Teleported to " .. best.Name, 2.0)
+    else
+        MetanHub:Notify("TELEPORT", "No rare item found.", 2.0)
+    end
+end)
+
+TeleportTab:CreateSection("Players", Assets.Tabs.Player)
+local function getOtherPlayerNames()
+    local list = {}
+    for _, p in ipairs(Services.Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            table.insert(list, p.Name)
+        end
+    end
+    if #list == 0 then table.insert(list, "--") end
+    return list
+end
+local SelectedPlayerName = getOtherPlayerNames()[1]
+local PlayerDrop = TeleportTab:CreateDropdown("Target Player", getOtherPlayerNames(), function(val)
+    SelectedPlayerName = val
+end)
+TeleportTab:CreateButton("Refresh Player List", function()
+    PlayerDrop:Refresh(getOtherPlayerNames(), true)
+    SelectedPlayerName = PlayerDrop:Get()
+end)
+TeleportTab:CreateButton("TP to Selected Player", function()
+    local _, _, hrp = getChar()
+    local targetPlr = Services.Players:FindFirstChild(SelectedPlayerName)
+    local tChar = targetPlr and targetPlr.Character
+    local tRoot = tChar and (tChar:FindFirstChild("HumanoidRootPart") or tChar.PrimaryPart)
+    if hrp and tRoot then
+        hrp.CFrame = tRoot.CFrame * CFrame.new(0, 3, 2)
+        MetanHub:Notify("TELEPORT", "Teleported to " .. targetPlr.Name, 2.0)
+    else
+        MetanHub:Notify("TELEPORT", "Player character unavailable.", 2.0)
+    end
 end)
 
 -- ATMOSPHERE TAB
