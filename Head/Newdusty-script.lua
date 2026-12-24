@@ -1,5 +1,4 @@
 
-
 local Services = {
     Players = game:GetService("Players"),
     TweenService = game:GetService("TweenService"),
@@ -145,6 +144,9 @@ local RareItems = safeRequire(Tables:FindFirstChild("RareItems")) or {}
 local CameraFolder = Modules:FindFirstChild("Camera")
 local CutsceneState = safeRequire(CameraFolder and CameraFolder:FindFirstChild("CutsceneState"))
 
+local TerrainShared = Modules:FindFirstChild("TerrainShared")
+local RoadPath = safeRequire(TerrainShared and TerrainShared:FindFirstChild("Classes") and TerrainShared.Classes:FindFirstChild("Path") and TerrainShared.Classes.Path:FindFirstChild("RoadPath"))
+
 local CarQOL = Modules:FindFirstChild("CarQOLController")
 local CarShared = CarQOL and CarQOL:FindFirstChild("Shared")
 local CarUtil = safeRequire(CarShared and CarShared:FindFirstChild("CarUtil"))
@@ -159,6 +161,12 @@ for _, name in ipairs(RareItems) do
     RareSet[name] = true
 end
 RareSet["Golden Egg Launcher"] = true
+
+-- Common food in RareItems deprioritized in Rare ESP so weapons/parts stay visible
+local CommonFoodSet = {
+    ["Bread"] = true, ["Burger"] = true, ["Donut"] = true,
+    ["Onion"] = true, ["Pizza"] = true, ["Peper"] = true,
+}
 
 local FuelNames = {
     ["GasCan"] = true, ["gascan"] = true, ["DieselCan"] = true,
@@ -210,10 +218,9 @@ local State = {
     EggRapidAmmo = false,
     EggAutoGround = false,
     EggAutoFarm = false,
-    EggFarmSteps = 8,
+    EggFarmSteps = 10,
     InfStamina = false,
     AntiCold = false,
-    AntiHunger = false,
     WalkSpeedBonus = 0,
     Fly = false,
     FlySpeed = 60,
@@ -2112,7 +2119,7 @@ local function isRealGunModel(obj)
     if GunTable and GunTable[obj.Name] ~= nil then
         return true
     end
-    return false
+    return obj:HasTag("Gun")
 end
 
 local function isGiftModel(obj)
@@ -2185,7 +2192,7 @@ local function isPartInCarOrLocked(target)
     return false
 end
 
-local function bringObjectAtOffset(target, offsetCF)
+local function bringObjectAtOffset(target, offsetCF, keepDragged)
     local _, _, hrp = getChar()
     if not hrp or not target or not target.Parent then return false end
     local part = target:IsA("BasePart") and target or (target:FindFirstChild("Handle") or target.PrimaryPart or target:FindFirstChildWhichIsA("BasePart", true))
@@ -2207,29 +2214,41 @@ local function bringObjectAtOffset(target, offsetCF)
         part.AssemblyAngularVelocity = Vector3.zero
     end)
     task.wait(0.06)
-    if DragRemote and part.Parent then
-        pcall(function() DragRemote:InvokeServer(part, false, 0, Vector3.new(0, 0, -1)) end)
+    if not keepDragged then
+        if DragRemote and part.Parent then
+            pcall(function() DragRemote:InvokeServer(part, false, 0, Vector3.new(0, 0, -1)) end)
+        end
+        task.wait(0.04)
     end
-    task.wait(0.04)
     return true
 end
 
 local function bringObject(target)
-    return bringObjectAtOffset(target, CFrame.new(0, 1.5, -5))
+    return bringObjectAtOffset(target, CFrame.new(0, 1.5, -5), false)
 end
 
 local function openGiftModel(obj)
     if not obj or not obj.Parent then return end
+    local part = obj:FindFirstChild("Handle") or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+
+    -- Try specific gift/collectible remotes
     if obj.Name == "RedEnvelope" or obj:FindFirstChild("RedEnvelope") then
         fireNet("UseRedEnvelope", obj)
-    elseif obj.Name == "XenoShard" or obj:FindFirstChild("XenoShard") then
+    end
+    if obj.Name == "XenoShard" or obj:FindFirstChild("XenoShard") then
         fireNet("UseXenoShard", obj)
-    elseif obj.Name == "EasterEgg" or obj:FindFirstChild("EasterEgg") then
+    end
+    if obj.Name == "EasterEgg" or obj:FindFirstChild("EasterEgg") then
         fireNet("UseEasterEgg", obj)
-    elseif string.find(string.lower(obj.Name), "elf", 1, true) then
+    end
+    if string.find(string.lower(obj.Name), "elf", 1, true) then
         fireNet("CollectElfGift", obj)
     end
+    if obj:HasTag("ToolItem") then
+        fireNet("TOOLITEM_ACTIVATE", obj)
+    end
 
+    -- Try generic activation remotes, prompts & detectors
     for _, desc in ipairs(obj:GetDescendants()) do
         if desc:IsA("ProximityPrompt") and fireproximityprompt then
             pcall(fireproximityprompt, desc)
@@ -2239,9 +2258,14 @@ local function openGiftModel(obj)
             pcall(function() desc:FireServer() end)
         end
     end
+
+    -- Also release drag cleanly if held
+    if DragRemote and part and part.Parent then
+        pcall(function() DragRemote:InvokeServer(part, false, 0, Vector3.new(0, 0, -1)) end)
+    end
 end
 
-local function bringMultipleByFilter(predicate, maxCount, title, onBroughtEach)
+local function bringMultipleByFilter(predicate, maxCount, title, onBroughtEach, keepDraggedBeforeCb)
     if isBringingNow then
         MetanHub:Notify("LOOT", "Already bringing items...", 1.5)
         return
@@ -2278,10 +2302,11 @@ local function bringMultipleByFilter(predicate, maxCount, title, onBroughtEach)
                 local col = (i - 1) % 5 - 2
                 local row = math.floor((i - 1) / 5)
                 local offset = CFrame.new(col * 2.2, 1.5, -5 - row * 2.2)
-                if bringObjectAtOffset(itemObj, offset) then
+                if bringObjectAtOffset(itemObj, offset, keepDraggedBeforeCb) then
                     count += 1
                     if onBroughtEach then
                         pcall(onBroughtEach, itemObj)
+                        task.wait(0.05)
                     end
                 end
             end
@@ -2292,7 +2317,7 @@ local function bringMultipleByFilter(predicate, maxCount, title, onBroughtEach)
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- GOLDEN EGG LAUNCHER AUTO FARM (FAST ROAD SCAN)
+-- GOLDEN EGG LAUNCHER AUTO FARM (ROADPATH + TERRAIN PAD AWARE)
 -- ═══════════════════════════════════════════════════════════════
 local EggFarmToggle = nil
 
@@ -2308,6 +2333,19 @@ local function findGoldenEggInWorkspace()
     return nil, nil
 end
 
+local function getRoadPositionAhead(startPos, stepDist)
+    local seed = workspace:GetAttribute("TerrainSeed") or workspace:GetAttribute("Seed") or Services.ReplicatedStorage:GetAttribute("TerrainSeed")
+    if RoadPath and RoadPath.PositionAt and type(seed) == "number" then
+        local currentMeter = -startPos.Z
+        local ok, roadPos = pcall(RoadPath.PositionAt, seed, currentMeter + stepDist)
+        if ok and typeof(roadPos) == "Vector3" then
+            return roadPos
+        end
+    end
+    -- Road always advances along -Z (RoadPath.PositionAt: Z = -meter)
+    return Vector3.new(startPos.X, startPos.Y, startPos.Z - stepDist)
+end
+
 local function RunGoldenEggAutoFarm()
     local char, hum, hrp = getChar()
     if not (char and hum and hrp) then
@@ -2317,7 +2355,7 @@ local function RunGoldenEggAutoFarm()
         return
     end
 
-    -- 1. Check loaded workspace right now
+    -- 1. Check loaded workspace first
     local foundObj, foundPart = findGoldenEggInWorkspace()
     if foundObj and foundPart then
         if not isPartInCarOrLocked(foundObj) then
@@ -2332,40 +2370,60 @@ local function RunGoldenEggAutoFarm()
         return
     end
 
-    -- 2. Scan forward along camera/road direction
+    -- 2. Scan step-by-step along -Z / RoadPath so buildings & WorldItems stream in
     local startCF = hrp.CFrame
-    local look = CurrentCamera.CFrame.LookVector
-    local flatDir = Vector3.new(look.X, 0, look.Z)
-    flatDir = flatDir.Magnitude > 0.05 and flatDir.Unit or Vector3.new(0, 0, -1)
-
     local wasAnchored = hrp.Anchored
     local rayParams = RaycastParams.new()
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
     rayParams.FilterDescendantsInstances = { char }
 
-    MetanHub:Notify("EGG FARM", "Scanning road chunks...", 2.0)
+    MetanHub:Notify("EGG FARM", "Scanning road & buildings...", 2.0)
 
-    local steps = math.max(1, State.EggFarmSteps or 8)
+    local steps = math.max(1, State.EggFarmSteps or 10)
     local foundAny = false
+
+    local caughtObj, caughtPart = nil, nil
+    local eggCatchConn = workspace.DescendantAdded:Connect(function(d)
+        if d:IsA("Model") and d.Name == "Golden Egg Launcher" then
+            caughtObj = d
+        end
+    end)
 
     for step = 1, steps do
         if not IsAlive or not State.EggAutoFarm then break end
 
-        local targetXZ = startCF.Position + flatDir * (step * 420)
-        local groundHit = workspace:Raycast(Vector3.new(targetXZ.X, startCF.Position.Y + 200, targetXZ.Z), Vector3.new(0, -500, 0), rayParams)
-        local safeY = groundHit and (groundHit.Position.Y + 18) or (startCF.Position.Y + 25)
+        local targetPos = getRoadPositionAhead(startCF.Position, step * 380)
+        -- If a nearby building pad exists around this Z, snap closer to it
+        for _, pad in ipairs(Services.CollectionService:GetTagged("TerrainBuildingPad")) do
+            if pad:IsA("Model") then
+                local padPos = pad:GetPivot().Position
+                if math.abs(padPos.Z - targetPos.Z) < 220 then
+                    targetPos = Vector3.new(padPos.X, padPos.Y, padPos.Z)
+                    break
+                end
+            end
+        end
+
+        local groundHit = workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 250, targetPos.Z), Vector3.new(0, -600, 0), rayParams)
+        local safeY = groundHit and (groundHit.Position.Y + 22) or (targetPos.Y + 35)
 
         if hrp and hrp.Parent then
             hrp.Anchored = true
             hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.CFrame = CFrame.lookAt(Vector3.new(targetXZ.X, safeY, targetXZ.Z), Vector3.new(targetXZ.X, safeY, targetXZ.Z) + flatDir)
+            hrp.CFrame = CFrame.new(targetPos.X, safeY, targetPos.Z)
         end
 
-        task.wait(0.45)
+        task.wait(0.65)
 
         local obj, part = findGoldenEggInWorkspace()
+        if not obj and caughtObj and caughtObj.Parent then
+            obj = caughtObj
+            part = obj.PrimaryPart or obj:FindFirstChild("Handle") or obj:FindFirstChildWhichIsA("BasePart", true)
+        end
+
         if obj and part then
             foundAny = true
+            eggCatchConn:Disconnect()
             if hrp and hrp.Parent then
                 hrp.Anchored = false
                 hrp.CFrame = part.CFrame + Vector3.new(0, 4, 0)
@@ -2380,7 +2438,8 @@ local function RunGoldenEggAutoFarm()
         end
     end
 
-    -- 3. Not found -> restore to startCF and report Done: Not Found
+    eggCatchConn:Disconnect()
+
     if hrp and hrp.Parent then
         hrp.CFrame = startCF
         hrp.AssemblyLinearVelocity = Vector3.zero
@@ -2399,7 +2458,7 @@ local function RunGoldenEggAutoFarm()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- IMPROVED ESP SYSTEM (TRANSPARENT FILL, POOLED, LIVE UPDATES)
+-- IMPROVED ESP SYSTEM (FAIR QUOTA POOL + SELECTIONBOX FALLBACK)
 -- ═══════════════════════════════════════════════════════════════
 local EspFolder = Instance.new("Folder")
 EspFolder.Name = "MetanEspFolder"
@@ -2414,11 +2473,11 @@ local EspCategories = {
 }
 
 local EspConfig = {
-    Enemy = { Color = Color3.fromRGB(255, 75, 75), Offset = Vector3.new(0, 3.2, 0), Priority = 1, MaxDist = 700 },
-    Rare  = { Color = Color3.fromRGB(255, 215, 40), Offset = Vector3.new(0, 2.2, 0), Priority = 2, MaxDist = 800 },
-    Gun   = { Color = Color3.fromRGB(80, 180, 255), Offset = Vector3.new(0, 1.4, 0), Priority = 3, MaxDist = 600 },
-    Car   = { Color = Color3.fromRGB(100, 255, 140), Offset = Vector3.new(0, 7.5, 0), Priority = 4, MaxDist = 1500 },
-    Cap   = { Color = Color3.fromRGB(255, 170, 60), Offset = Vector3.new(0, 1.0, 0), Priority = 5, MaxDist = 300 },
+    Enemy = { Color = Color3.fromRGB(255, 75, 75), Offset = Vector3.new(0, 3.2, 0), MaxDist = 700 },
+    Gun   = { Color = Color3.fromRGB(80, 180, 255), Offset = Vector3.new(0, 1.4, 0), MaxDist = 700 },
+    Rare  = { Color = Color3.fromRGB(255, 215, 40), Offset = Vector3.new(0, 2.2, 0), MaxDist = 800 },
+    Car   = { Color = Color3.fromRGB(100, 255, 140), Offset = Vector3.new(0, 7.5, 0), MaxDist = 1500 },
+    Cap   = { Color = Color3.fromRGB(255, 170, 60), Offset = Vector3.new(0, 1.0, 0), MaxDist = 300 },
 }
 
 local MAX_HIGHLIGHTS = 28
@@ -2480,9 +2539,21 @@ local function ensureEspEntry(obj, espKey, labelText)
     lbl.Text = labelText
     lbl.Parent = bb
 
+    -- SelectionBox backup outline (unlimited in Roblox, transparent inside)
+    local sb = Instance.new("SelectionBox")
+    sb.Name = "_EspSB_" .. espKey
+    sb.Adornee = obj
+    sb.Color3 = cfg.Color
+    sb.LineThickness = 0.03
+    sb.Transparency = 0.2
+    sb.SurfaceTransparency = 1
+    sb.Visible = false
+    sb.Parent = EspFolder
+
     bucket[obj] = {
         Billboard = bb,
         Label = lbl,
+        SelectionBox = sb,
         Name = labelText,
         Part = part,
         HLTarget = obj,
@@ -2495,6 +2566,7 @@ local function clearEsp(category)
         if not bucket then return end
         for obj, data in pairs(bucket) do
             if data.Billboard then data.Billboard:Destroy() end
+            if data.SelectionBox then data.SelectionBox:Destroy() end
             bucket[obj] = nil
         end
     end
@@ -2548,7 +2620,7 @@ local function refreshEsp()
 
     if State.EspGuns then
         for _, g in ipairs(Services.CollectionService:GetTagged("Gun")) do
-            if isRealGunModel(g) and g:IsDescendantOf(workspace) and (not char or not g:IsDescendantOf(char)) then
+            if g:IsA("Model") and not ExcludedPropNames[g.Name] and g:IsDescendantOf(workspace) and (not char or not g:IsDescendantOf(char)) then
                 ensureEspEntry(g, "Gun", g.Name)
             end
         end
@@ -2562,10 +2634,12 @@ local function refreshEsp()
         end
     end
 
-    if State.EspRare or State.EspCaps or State.EspEnemies then
+    if State.EspRare or State.EspCaps or State.EspEnemies or State.EspGuns then
         for _, desc in ipairs(workspace:GetDescendants()) do
-            if State.EspRare and desc:IsA("Model") and RareSet[desc.Name] and (not char or not desc:IsDescendantOf(char)) then
+            if State.EspRare and desc:IsA("Model") and RareSet[desc.Name] and not ExcludedPropNames[desc.Name] and (not char or not desc:IsDescendantOf(char)) then
                 ensureEspEntry(desc, "Rare", desc.Name)
+            elseif State.EspGuns and desc:IsA("Model") and GunTable and GunTable[desc.Name] ~= nil and (not char or not desc:IsDescendantOf(char)) then
+                ensureEspEntry(desc, "Gun", desc.Name)
             elseif State.EspCaps and (desc.Name == "BottleCap" or desc.Name == "BottleCapPile") and not desc:GetAttribute("Collected") then
                 ensureEspEntry(desc, "Cap", "Caps")
             elseif State.EspEnemies and desc:IsA("Model") and (KnownEnemyNames[desc.Name] or KnownBossNames[desc.Name]) and isEnemyModel(desc) then
@@ -2574,8 +2648,15 @@ local function refreshEsp()
         end
     end
 
-    local candidates = {}
-    local seenHL = {}
+    -- Collect valid items per category and sort each category fairly
+    local perCategory = {}
+    local activeKeys = {}
+    for _, espKey in ipairs({ "Enemy", "Gun", "Rare", "Car", "Cap" }) do
+        if isEspKeyEnabled(espKey) then
+            table.insert(activeKeys, espKey)
+            perCategory[espKey] = {}
+        end
+    end
 
     for espKey, bucket in pairs(EspCategories) do
         local enabled = isEspKeyEnabled(espKey)
@@ -2602,19 +2683,23 @@ local function refreshEsp()
 
             if not valid then
                 if data.Billboard then data.Billboard:Destroy() end
+                if data.SelectionBox then data.SelectionBox:Destroy() end
                 bucket[obj] = nil
             else
                 local d = (data.Part.Position - myPos).Magnitude
                 local inRange = d <= cfg.MaxDist
                 data.Billboard.Enabled = inRange
+                if data.SelectionBox then data.SelectionBox.Visible = false end
                 if inRange then
                     data.Label.Text = string.format("%s [%dm]", data.Name, math.floor(d))
-                    if data.HLTarget and data.HLTarget.Parent and not seenHL[data.HLTarget] then
-                        seenHL[data.HLTarget] = true
-                        table.insert(candidates, {
-                            Target = data.HLTarget,
+                    if perCategory[espKey] then
+                        -- In Rare category, prioritize real rare items/weapons before common food
+                        local subPenalty = (espKey == "Rare" and CommonFoodSet[data.Name]) and 5000 or 0
+                        if data.Name == "Golden Egg Launcher" then subPenalty = -10000 end
+                        table.insert(perCategory[espKey], {
+                            Data = data,
                             Color = cfg.Color,
-                            Score = cfg.Priority * 10000 + d,
+                            SortKey = subPenalty + d,
                         })
                     end
                 end
@@ -2622,22 +2707,57 @@ local function refreshEsp()
         end
     end
 
-    table.sort(candidates, function(a, b)
-        return a.Score < b.Score
-    end)
+    for _, list in pairs(perCategory) do
+        table.sort(list, function(a, b) return a.SortKey < b.SortKey end)
+    end
+
+    -- Round-robin assign the 28 Highlights across all active categories so no category starves another
+    local chosenHL = {}
+    local seenHL = {}
+    local idx = {}
+    for _, k in ipairs(activeKeys) do idx[k] = 1 end
+
+    while #chosenHL < MAX_HIGHLIGHTS and #activeKeys > 0 do
+        local addedAny = false
+        for _, k in ipairs(activeKeys) do
+            if #chosenHL >= MAX_HIGHLIGHTS then break end
+            local list = perCategory[k]
+            while idx[k] <= #list do
+                local item = list[idx[k]]
+                idx[k] += 1
+                local target = item.Data.HLTarget
+                if target and target.Parent and not seenHL[target] then
+                    seenHL[target] = true
+                    table.insert(chosenHL, item)
+                    addedAny = true
+                    break
+                end
+            end
+        end
+        if not addedAny then break end
+    end
 
     for i = 1, MAX_HIGHLIGHTS do
         local hl = HighlightPool[i]
-        local cand = candidates[i]
-        if cand then
-            hl.Adornee = cand.Target
+        local item = chosenHL[i]
+        if item then
+            hl.Adornee = item.Data.HLTarget
             hl.FillTransparency = 1
             hl.OutlineTransparency = 0
-            hl.OutlineColor = cand.Color
+            hl.OutlineColor = item.Color
             hl.Enabled = true
         else
             hl.Enabled = false
             hl.Adornee = nil
+        end
+    end
+
+    -- Any remaining items beyond the 28 Highlights still get a crisp SelectionBox outline
+    for _, list in pairs(perCategory) do
+        for _, item in ipairs(list) do
+            if not seenHL[item.Data.HLTarget] and item.Data.SelectionBox then
+                item.Data.SelectionBox.Visible = true
+            end
         end
     end
 end
@@ -2661,7 +2781,7 @@ AddConnection(workspace.DescendantAdded:Connect(function(desc)
         espDirty = true
     elseif State.EspRare and desc:IsA("Model") and RareSet[desc.Name] then
         espDirty = true
-    elseif State.EspGuns and desc:IsA("Model") and desc:HasTag("Gun") then
+    elseif State.EspGuns and desc:IsA("Model") and (desc:HasTag("Gun") or (GunTable and GunTable[desc.Name] ~= nil)) then
         espDirty = true
     elseif State.EspCars and desc:IsA("Model") and desc:HasTag("Cars") then
         espDirty = true
@@ -2672,16 +2792,10 @@ AddConnection(workspace.DescendantAdded:Connect(function(desc)
     end
 end))
 
--- Anti-Cold & Anti-Hunger Helpers
+-- Anti-Blizzard & Frost FX Helper (Client protection)
 local function applyAntiCold()
     if not State.AntiCold then return end
 
-    local maxVal = LocalPlayer:GetAttribute("FreezeMeterMax")
-    if type(maxVal) == "number" and maxVal > 0 then
-        if LocalPlayer:GetAttribute("FreezeMeter") ~= maxVal then
-            LocalPlayer:SetAttribute("FreezeMeter", maxVal)
-        end
-    end
     if LocalPlayer:GetAttribute("FreezeMeterActive") ~= false then
         LocalPlayer:SetAttribute("FreezeMeterActive", false)
     end
@@ -2702,24 +2816,6 @@ local function applyAntiCold()
     local haze = PlayerGui:FindFirstChild("FreezeMeterHaze")
     if haze and haze:IsA("ScreenGui") and haze.Enabled then
         haze.Enabled = false
-    end
-end
-
-local function applyAntiHunger(hum)
-    if not State.AntiHunger then return end
-    for _, attrName in ipairs({ "Hunger", "hunger", "HungerMeter" }) do
-        local cur = LocalPlayer:GetAttribute(attrName)
-        if type(cur) == "number" then
-            local maxH = LocalPlayer:GetAttribute(attrName .. "Max") or 100
-            if cur < maxH then LocalPlayer:SetAttribute(attrName, maxH) end
-        end
-        if hum then
-            local hCur = hum:GetAttribute(attrName)
-            if type(hCur) == "number" then
-                local hMax = hum:GetAttribute(attrName .. "Max") or 100
-                if hCur < hMax then hum:SetAttribute(attrName, hMax) end
-            end
-        end
     end
 end
 
@@ -2889,7 +2985,7 @@ local function stepCarBoost(dt)
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- BACKGROUND LOOPS (COMBAT, ANTI-COLD, ESP, AUTO-EAT, ETC.)
+-- BACKGROUND LOOPS (COMBAT, ANTI-BLIZZARD, ESP, AUTO-EAT, ETC.)
 -- ═══════════════════════════════════════════════════════════════
 task.spawn(function()
     while IsAlive and ScreenGui.Parent do
@@ -3035,7 +3131,6 @@ AddConnection(Services.RunService.Heartbeat:Connect(function(dt)
         elseif hum:GetAttribute("Energized") then
             hum:SetAttribute("Energized", nil)
         end
-        applyAntiHunger(hum)
         if State.WalkSpeedBonus > 0 then
             hum:SetAttribute("TempSpeed", State.WalkSpeedBonus)
         elseif hum:GetAttribute("TempSpeed") ~= nil and State.WalkSpeedBonus == 0 then
@@ -3090,6 +3185,7 @@ local function RunDiagnosticTest()
     addLine(MeleeTable and "OK" or "FAIL", "Table: MeleeTable", MeleeTable and "Loaded" or "Missing")
     addLine(CarUtil and "OK" or "FAIL", "Module: CarUtil", CarUtil and "Loaded" or "Missing")
     addLine(CarStats and "OK" or "FAIL", "Module: CarStats", CarStats and "Loaded" or "Missing")
+    addLine(RoadPath and "OK" or "WARN", "Module: RoadPath", RoadPath and "Loaded" or "Missing")
     addLine(CutsceneState and "OK" or "WARN", "CutsceneState", CutsceneState and "Loaded" or "Missing")
 
     local char, hum, hrp = getChar()
@@ -3099,12 +3195,6 @@ local function RunDiagnosticTest()
         tostring(LocalPlayer:GetAttribute("FreezeMeter")),
         tostring(LocalPlayer:GetAttribute("FreezeMeterMax"))
     )) or "Not spawned")
-
-    local lpAttrs = {}
-    for k, v in pairs(LocalPlayer:GetAttributes()) do
-        table.insert(lpAttrs, tostring(k) .. "=" .. tostring(v))
-    end
-    addLine("INFO", "LocalPlayer Attrs", #lpAttrs > 0 and table.concat(lpAttrs, ", ") or "None")
 
     local eqGun = getEquippedGun()
     addLine(eqGun and "OK" or "INFO", "Equipped Gun", eqGun and eqGun.Name or "None equipped")
@@ -3118,7 +3208,7 @@ local function RunDiagnosticTest()
     local featureList = {
         "GunKillAura", "MeleeKillAura", "SmartBossCheck", "NoRecoil", "InfiniteAmmo",
         "RapidFire", "FastMelee", "EggRapidAmmo", "EggAutoGround", "EggAutoFarm",
-        "EggFarmSteps", "InfStamina", "AntiCold", "AntiHunger", "WalkSpeedBonus",
+        "EggFarmSteps", "InfStamina", "AntiCold", "WalkSpeedBonus",
         "Fly", "Noclip", "InfJump", "AutoEat", "AutoRevive", "AntiAFK",
         "AutoCaps", "AutoCollectables", "BringCount", "CarBoost", "CarTuneBoost",
         "EspEnemies", "EspRare", "EspGuns", "EspCars", "EspCaps", "Fullbright", "NoFog"
@@ -3314,7 +3404,7 @@ end)
 -- PLAYER TAB
 PlayerTab:CreateSection("Movement & Stamina", Assets.Tabs.Player)
 bindToggle(PlayerTab, "Infinite Stamina", "InfStamina")
-bindToggle(PlayerTab, "Anti-Cold (No Frost FX / Freeze UI)", "AntiCold", function(on)
+bindToggle(PlayerTab, "Anti-Blizzard & Frost FX", "AntiCold", function(on)
     if not on then
         local vig = PlayerGui:FindFirstChild("FreezeMeterVignette")
         if vig and vig:IsA("ScreenGui") then vig.Enabled = true end
@@ -3324,7 +3414,6 @@ bindToggle(PlayerTab, "Anti-Cold (No Frost FX / Freeze UI)", "AntiCold", functio
         applyAntiCold()
     end
 end)
-bindToggle(PlayerTab, "Anti-Hunger (Client Lock)", "AntiHunger")
 PlayerTab:CreateButton("Bring Nearest Heat / Heater", function()
     bringMultipleByFilter(function(obj)
         return obj:HasTag("HeatSource") or obj.Name == "PortableHeater" or obj.Name == "CampfireKit" or string.find(string.lower(obj.Name), "heater", 1, true)
@@ -3380,14 +3469,14 @@ bindToggle(FarmTab, "Auto Collect Charms / Eggs / Shards", "AutoCollectables")
 FarmTab:CreateSection("Bring Multiple Items", Assets.Tabs.Whitelist)
 bindSlider(FarmTab, "Bring Count (Items per click)", "BringCount", 1, 25)
 FarmTab:CreateButton("Bring & Open Gifts / Presents", function()
-    bringMultipleByFilter(isGiftModel, State.BringCount, "Gifts", openGiftModel)
+    bringMultipleByFilter(isGiftModel, State.BringCount, "Gifts", openGiftModel, true)
 end)
 FarmTab:CreateButton("Bring Multiple Rare Items", function()
     bringMultipleByFilter(function(obj)
         return RareSet[obj.Name] == true and not ExcludedPropNames[obj.Name]
     end, State.BringCount, "Rare Items")
 end)
-FarmTab:CreateButton("Bring Multiple Guns (Real Guns Only)", function()
+FarmTab:CreateButton("Bring Multiple Guns", function()
     bringMultipleByFilter(isRealGunModel, State.BringCount, "Guns")
 end)
 FarmTab:CreateButton("Bring Multiple Fuel / Cans", function()
