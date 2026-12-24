@@ -2312,11 +2312,6 @@ local function bringMultipleByFilter(predicate, maxCount, title, onBroughtEach, 
     end)
 end
 
--- ═══════════════════════════════════════════════════════════════
--- WORLD HELPERS & MAX CHUNK LOADER
--- ═══════════════════════════════════════════════════════════════
-local isLoadingChunks = false
-
 local function findGoldenEggInWorkspace()
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj:IsA("Model") and obj.Name == "Golden Egg Launcher" then
@@ -2327,170 +2322,6 @@ local function findGoldenEggInWorkspace()
         end
     end
     return nil, nil
-end
-
-local function fetchWorldSampler()
-    local ts = Services.ReplicatedStorage:FindFirstChild("TerrainSync")
-    local tsd = ts and ts:FindFirstChild("TerrainSyncData")
-    if not (tsd and WorldSampler and RoadPath) then return nil end
-
-    local ok, packet = pcall(function() return tsd:InvokeServer() end)
-    if not (ok and type(packet) == "table" and packet.version == 1 and type(packet.config) == "table") then
-        return nil
-    end
-    if TerrainConstants and TerrainConstants.Rebind then
-        pcall(TerrainConstants.Rebind, packet.config)
-    end
-    pcall(RoadPath.Configure, packet.config)
-    local sOk, sampler = pcall(WorldSampler.newFromSnapshot, packet)
-    return sOk and sampler or nil
-end
-
-local function waitForChunkReady(targetPos, rayParams)
-    local lastSpawnTime = os.clock()
-    local spawnCount = 0
-    local spawnConn = workspace.DescendantAdded:Connect(function()
-        spawnCount += 1
-        lastSpawnTime = os.clock()
-    end)
-
-    local startWait = os.clock()
-    while IsAlive and isLoadingChunks do
-        local elapsed = os.clock() - startWait
-        if elapsed >= 3.0 then break end
-
-        local meshFolder = workspace:FindFirstChild("TerrainMeshChunks")
-        local meshReady = true
-        if meshFolder then
-            local missing = meshFolder:GetAttribute("Missing") or 0
-            local inflight = meshFolder:GetAttribute("Inflight") or 0
-            meshReady = (missing == 0 and inflight == 0)
-        else
-            local hit = workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 120, targetPos.Z), Vector3.new(0, -350, 0), rayParams)
-            meshReady = (hit ~= nil)
-        end
-
-        local idleTime = os.clock() - lastSpawnTime
-        if meshReady and elapsed >= 0.40 and idleTime >= 0.25 then
-            break
-        end
-
-        task.wait(0.08)
-    end
-
-    spawnConn:Disconnect()
-    return spawnCount
-end
-
-local function RunLoadMaxChunks()
-    if isLoadingChunks then
-        isLoadingChunks = false
-        MetanHub:Notify("CHUNKS", "Stopping chunk loader...", 2.0)
-        return
-    end
-
-    local char, hum, hrp = getChar()
-    if not (char and hum and hrp) or hum.Health <= 0 then
-        MetanHub:Notify("CHUNKS", "Character not found.", 2.5)
-        return
-    end
-
-    if hum.SeatPart then
-        MetanHub:Notify("CHUNKS", "Exit vehicle before loading chunks.", 2.5)
-        return
-    end
-
-    isLoadingChunks = true
-    MetanHub:Notify("CHUNKS", "Loading max chunks...", 2.5)
-
-    task.spawn(function()
-        local startCF = hrp.CFrame
-        local wasAnchored = hrp.Anchored
-        local sampler = fetchWorldSampler()
-        local currentMeter = sampler and sampler:NearestRoadMeter(startCF.Position.X, startCF.Position.Z) or (-startCF.Position.Z)
-
-        local rayParams = RaycastParams.new()
-        rayParams.FilterType = Enum.RaycastFilterType.Exclude
-        rayParams.FilterDescendantsInstances = { char }
-
-        local meshFolder = workspace:FindFirstChild("TerrainMeshChunks")
-        local prevLive = meshFolder and (meshFolder:GetAttribute("Live") or 0) or 0
-        local maxLive = prevLive
-        local stagnantSteps = 0
-        local loadedSteps = 0
-        local maxSteps = 45
-
-        local ok = pcall(function()
-            for step = 1, maxSteps do
-                if not (IsAlive and isLoadingChunks and hrp and hrp.Parent and hum and hum.Health > 0) then
-                    break
-                end
-
-                currentMeter += 400
-
-                local targetX, targetY, targetZ
-                if sampler then
-                    local roadCF = sampler:RoadCFrameAt(currentMeter)
-                    targetX = roadCF.Position.X
-                    targetZ = roadCF.Position.Z
-                    targetY = sampler:GetGroundHeight(targetX, targetZ) + 18
-                else
-                    targetX = startCF.Position.X
-                    targetZ = -currentMeter
-                    targetY = startCF.Position.Y + 25
-                end
-
-                local targetVec = Vector3.new(targetX, targetY, targetZ)
-                pcall(function() LocalPlayer:RequestStreamAroundAsync(targetVec, 2) end)
-
-                if hrp and hrp.Parent then
-                    hrp.Anchored = true
-                    hrp.AssemblyLinearVelocity = Vector3.zero
-                    hrp.CFrame = CFrame.new(targetVec)
-                end
-
-                local spawned = waitForChunkReady(targetVec, rayParams)
-                loadedSteps = step
-
-                meshFolder = meshFolder or workspace:FindFirstChild("TerrainMeshChunks")
-                local liveNow = meshFolder and (meshFolder:GetAttribute("Live") or 0) or 0
-                if liveNow > maxLive then
-                    maxLive = liveNow
-                end
-
-                if liveNow > prevLive or spawned > 0 then
-                    stagnantSteps = 0
-                elseif step >= 10 then
-                    stagnantSteps += 1
-                    if stagnantSteps >= 8 then
-                        break
-                    end
-                end
-                prevLive = liveNow
-            end
-        end)
-
-        if hrp and hrp.Parent then
-            if IsAlive and hum and hum.Health > 0 then
-                hrp.CFrame = startCF
-            end
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.Anchored = wasAnchored
-        end
-
-        local wasStopped = not isLoadingChunks
-        isLoadingChunks = false
-
-        if IsAlive then
-            if not ok then
-                MetanHub:Notify("CHUNKS", "Chunk loading interrupted.", 3.0)
-            elseif meshFolder and maxLive > 0 then
-                MetanHub:Notify("CHUNKS", string.format("%s (%d Live Chunks / %d steps).", wasStopped and "Stopped" or "Done", maxLive, loadedSteps), 3.5)
-            else
-                MetanHub:Notify("CHUNKS", string.format("%s (%d steps / %dm loaded).", wasStopped and "Stopped" or "Done", loadedSteps, loadedSteps * 400), 3.5)
-            end
-        end
-    end)
 end
 
 -- ═══════════════════════════════════════════════════════════════
@@ -3272,7 +3103,6 @@ end
 local function CleanupAll()
     if not IsAlive then return end
     IsAlive = false
-    isLoadingChunks = false
 
     for k, v in pairs(State) do
         if type(v) == "boolean" then
@@ -3484,11 +3314,6 @@ PlayerTab:CreateButton("Use Nearby Syringe", function()
 end)
 
 -- FARM TAB
-FarmTab:CreateSection("World Chunks", Assets.Sections.Protection)
-FarmTab:CreateButton("Load Max Chunks", function()
-    RunLoadMaxChunks()
-end)
-
 FarmTab:CreateSection("Auto Collect", Assets.Tabs.Farm)
 bindToggle(FarmTab, "Auto Collect BottleCaps", "AutoCaps")
 bindToggle(FarmTab, "Auto Collect Charms / Eggs / Shards", "AutoCollectables")
