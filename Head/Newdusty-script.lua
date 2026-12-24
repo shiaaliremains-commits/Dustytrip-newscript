@@ -218,8 +218,6 @@ local State = {
     FastMelee = false,
     EggRapidAmmo = false,
     EggAutoGround = false,
-    EggAutoFarm = false,
-    EggFarmReturn = true,
     InfStamina = false,
     AntiCold = false,
     WalkSpeedBonus = 0,
@@ -257,7 +255,7 @@ local function SaveConfig()
 
     local dataToSave = {}
     for key, val in pairs(State) do
-        if key ~= "DiagnosticTest" and key ~= "EggAutoFarm" then
+        if key ~= "DiagnosticTest" then
             dataToSave[key] = val
         end
     end
@@ -285,7 +283,7 @@ local function LoadConfig()
             end)
             if decOk and type(decoded) == "table" then
                 for k, v in pairs(decoded) do
-                    if State[k] ~= nil and k ~= "DiagnosticTest" and k ~= "EggAutoFarm" then
+                    if State[k] ~= nil and k ~= "DiagnosticTest" then
                         State[k] = v
                     end
                 end
@@ -2315,17 +2313,8 @@ local function bringMultipleByFilter(predicate, maxCount, title, onBroughtEach, 
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- CONTINUOUS GOLDEN EGG LAUNCHER AUTO FARM (TERRAIN SYNC + CHUNK WAIT)
+-- CHUNK PRELOADER & OBJECT HELPERS (NO TELEPORT / NO RUBBERBAND)
 -- ═══════════════════════════════════════════════════════════════
-local EggFarmToggle = nil
-local EggFarmStatusPara = nil
-
-local function setEggFarmStatus(txt)
-    if EggFarmStatusPara then
-        EggFarmStatusPara:Set("Egg Farm Status", txt)
-    end
-end
-
 local function findGoldenEggInWorkspace()
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj:IsA("Model") and obj.Name == "Golden Egg Launcher" then
@@ -2355,161 +2344,90 @@ local function fetchWorldSampler()
     return sOk and sampler or nil
 end
 
-local function waitForChunkReady(targetPos, rayParams)
-    local lastSpawnTime = os.clock()
-    local spawnConn = workspace.DescendantAdded:Connect(function()
-        lastSpawnTime = os.clock()
-    end)
+local isPreloadingChunks = false
 
-    local startWait = os.clock()
-    while IsAlive and State.EggAutoFarm do
-        local elapsed = os.clock() - startWait
-        if elapsed >= 3.5 then break end
-
-        local meshFolder = workspace:FindFirstChild("TerrainMeshChunks")
-        local meshReady = true
-        if meshFolder then
-            local missing = meshFolder:GetAttribute("Missing") or 0
-            local inflight = meshFolder:GetAttribute("Inflight") or 0
-            meshReady = (missing == 0 and inflight == 0)
-        else
-            -- Voxel terrain mode: ensure ground exists beneath us
-            local hit = workspace:Raycast(Vector3.new(targetPos.X, targetPos.Y + 120, targetPos.Z), Vector3.new(0, -350, 0), rayParams)
-            meshReady = (hit ~= nil)
-        end
-
-        local idleTime = os.clock() - lastSpawnTime
-        if meshReady and elapsed >= 0.45 and idleTime >= 0.30 then
-            break
-        end
-
-        -- Early exit immediately if Golden Egg Launcher appears during wait
-        if findGoldenEggInWorkspace() then
-            break
-        end
-
-        task.wait(0.1)
+local function PreloadChunksAhead()
+    if isPreloadingChunks then
+        MetanHub:Notify("CHUNKS", "Already preloading chunks ahead...", 1.8)
+        return
     end
-
-    spawnConn:Disconnect()
-end
-
-local function RunGoldenEggAutoFarm()
-    local char, hum, hrp = getChar()
-    if not (char and hum and hrp) then
-        State.EggAutoFarm = false
-        if EggFarmToggle then EggFarmToggle:Set(false, true) end
-        setEggFarmStatus("Done: Not Found (No character)")
-        MetanHub:Notify("EGG FARM", "Done: Not Found (No character)", 3.0)
+    local _, _, hrp = getChar()
+    if not hrp then
+        MetanHub:Notify("CHUNKS", "Character not ready.", 2.0)
         return
     end
 
-    setEggFarmStatus("Checking loaded area...")
+    isPreloadingChunks = true
+    local startPos = hrp.Position
 
-    -- 1. Check currently loaded workspace first
-    local foundObj, foundPart = findGoldenEggInWorkspace()
-    if foundObj and foundPart then
-        if not isPartInCarOrLocked(foundObj) then
-            bringObject(foundObj)
-        else
-            hrp.CFrame = foundPart.CFrame + Vector3.new(0, 4, 0)
-        end
-        State.EggAutoFarm = false
-        if EggFarmToggle then EggFarmToggle:Set(false, true) end
-        setEggFarmStatus("Done: FOUND! Golden Egg Launcher")
-        MetanHub:Notify("EGG FARM", "Done: FOUND! Golden Egg Launcher", 5.0)
-        print("[EGG FARM] Done: FOUND at", foundPart.Position)
-        return
-    end
+    task.spawn(function()
+        local addedCount = 0
+        local conn = workspace.DescendantAdded:Connect(function()
+            addedCount += 1
+        end)
 
-    -- 2. Get exact Road Sampler from server (TerrainSyncData)
-    setEggFarmStatus("Syncing road path...")
-    local sampler = fetchWorldSampler()
-    local startCF = hrp.CFrame
-    local wasAnchored = hrp.Anchored
-    local currentMeter = sampler and sampler:NearestRoadMeter(startCF.Position.X, startCF.Position.Z) or (-startCF.Position.Z)
+        local ok, err = pcall(function()
+            MetanHub:Notify("CHUNKS", "Preloading chunks & buildings ahead...", 2.0)
 
-    local rayParams = RaycastParams.new()
-    rayParams.FilterType = Enum.RaycastFilterType.Exclude
-    rayParams.FilterDescendantsInstances = { char }
-
-    local caughtObj = nil
-    local eggCatchConn = workspace.DescendantAdded:Connect(function(d)
-        if d:IsA("Model") and d.Name == "Golden Egg Launcher" then
-            caughtObj = d
-        end
-    end)
-
-    MetanHub:Notify("EGG FARM", "Continuous road search started...", 2.5)
-
-    -- 3. Continuous infinite loop until FOUND or user turns OFF
-    while IsAlive and State.EggAutoFarm do
-        currentMeter += 350
-
-        local targetX, targetY, targetZ
-        if sampler then
-            local roadCF = sampler:RoadCFrameAt(currentMeter)
-            targetX = roadCF.Position.X
-            targetZ = roadCF.Position.Z
-            targetY = sampler:GetGroundHeight(targetX, targetZ) + 18
-        else
-            targetX = startCF.Position.X
-            targetZ = -currentMeter
-            targetY = startCF.Position.Y + 25
-        end
-
-        local targetVec = Vector3.new(targetX, targetY, targetZ)
-        setEggFarmStatus(string.format("Streaming chunk at %dm...", math.floor(currentMeter)))
-
-        pcall(function() LocalPlayer:RequestStreamAroundAsync(targetVec) end)
-
-        if hrp and hrp.Parent then
-            hrp.Anchored = true
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.CFrame = CFrame.new(targetVec)
-        end
-
-        waitForChunkReady(targetVec, rayParams)
-
-        local obj, part = findGoldenEggInWorkspace()
-        if not obj and caughtObj and caughtObj.Parent then
-            obj = caughtObj
-            part = obj.PrimaryPart or obj:FindFirstChild("Handle") or obj:FindFirstChildWhichIsA("BasePart", true)
-        end
-
-        if obj and part then
-            eggCatchConn:Disconnect()
-            if hrp and hrp.Parent then
-                hrp.Anchored = false
-                hrp.CFrame = part.CFrame + Vector3.new(0, 4, 0)
+            local sampler = fetchWorldSampler()
+            local baseMeter = 0
+            if sampler then
+                local mOk, mVal = pcall(function()
+                    return sampler:NearestRoadMeter(startPos.X, startPos.Z)
+                end)
+                if mOk and type(mVal) == "number" then
+                    baseMeter = mVal
+                else
+                    sampler = nil
+                end
             end
-            task.wait(0.2)
-            pcall(bringObject, obj)
-            State.EggAutoFarm = false
-            if EggFarmToggle then EggFarmToggle:Set(false, true) end
-            setEggFarmStatus(string.format("Done: FOUND at %dm!", math.floor(currentMeter)))
-            MetanHub:Notify("EGG FARM", "Done: FOUND! Golden Egg Launcher", 5.0)
-            print("[EGG FARM] Done: FOUND at", currentMeter, "m", part.Position)
-            return
+
+            local lookAheadSteps = { 250, 500, 750, 1000, 1250, 1500, 1750, 2000 }
+            for _, offset in ipairs(lookAheadSteps) do
+                if not (IsAlive and ScreenGui.Parent) then break end
+
+                local targetVec
+                if sampler then
+                    local pOk, roadPos = pcall(function()
+                        local roadCF = sampler:RoadCFrameAt(baseMeter + offset)
+                        local rx, rz = roadCF.Position.X, roadCF.Position.Z
+                        local ry = sampler:GetGroundHeight(rx, rz) + 12
+                        return Vector3.new(rx, ry, rz)
+                    end)
+                    if pOk and typeof(roadPos) == "Vector3" then
+                        targetVec = roadPos
+                    end
+                end
+
+                if not targetVec then
+                    targetVec = Vector3.new(startPos.X, startPos.Y + 12, startPos.Z - offset)
+                end
+
+                if workspace.StreamingEnabled then
+                    pcall(function()
+                        LocalPlayer:RequestStreamAroundAsync(targetVec, 1.2)
+                    end)
+                end
+                task.wait(0.08)
+            end
+        end)
+
+        if conn.Connected then
+            conn:Disconnect()
         end
-    end
+        isPreloadingChunks = false
 
-    -- 4. User manually turned OFF before finding it
-    eggCatchConn:Disconnect()
-
-    if hrp and hrp.Parent then
-        if State.EggFarmReturn then
-            hrp.CFrame = startCF
+        if not (IsAlive and ScreenGui.Parent) then return end
+        if ok then
+            local msg = workspace.StreamingEnabled
+                and string.format("Preload done (+%d instances streamed).", addedCount)
+                or "StreamingEnabled is OFF (map already local)."
+            MetanHub:Notify("CHUNKS", msg, 3.0)
+        else
+            warn("[MetanHub Preload Error]:", err)
+            MetanHub:Notify("CHUNKS", "Preload stopped safely.", 2.5)
         end
-        hrp.AssemblyLinearVelocity = Vector3.zero
-        hrp.Anchored = wasAnchored
-    end
-
-    State.EggAutoFarm = false
-    if EggFarmToggle then EggFarmToggle:Set(false, true) end
-    setEggFarmStatus(string.format("Done: Not Found (Stopped at %dm)", math.floor(currentMeter)))
-    MetanHub:Notify("EGG FARM", "Done: Not Found", 3.5)
-    print("[EGG FARM] Done: Not Found (Stopped at", math.floor(currentMeter), "m)")
+    end)
 end
 
 -- ═══════════════════════════════════════════════════════════════
@@ -3265,8 +3183,8 @@ local function RunDiagnosticTest()
 
     local featureList = {
         "GunKillAura", "MeleeKillAura", "SmartBossCheck", "NoRecoil", "InfiniteAmmo",
-        "RapidFire", "FastMelee", "EggRapidAmmo", "EggAutoGround", "EggAutoFarm",
-        "EggFarmReturn", "InfStamina", "AntiCold", "WalkSpeedBonus",
+        "RapidFire", "FastMelee", "EggRapidAmmo", "EggAutoGround",
+        "InfStamina", "AntiCold", "WalkSpeedBonus",
         "Fly", "Noclip", "InfJump", "AutoEat", "AutoRevive", "AntiAFK",
         "AutoCaps", "AutoCollectables", "BringCount", "CarBoost", "CarTuneBoost",
         "EspEnemies", "EspRare", "EspGuns", "EspCars", "EspCaps", "Fullbright", "NoFog"
@@ -3291,6 +3209,7 @@ end
 local function CleanupAll()
     if not IsAlive then return end
     IsAlive = false
+    isPreloadingChunks = false
 
     for k, v in pairs(State) do
         if type(v) == "boolean" then
@@ -3360,7 +3279,7 @@ local function bindToggle(tab, label, key, onChange)
         State[key] = val
         diagLog(key .. " = " .. tostring(val))
         if onChange then onChange(val) end
-        if State.AutoSaveConfig and key ~= "EggAutoFarm" and key ~= "DiagnosticTest" then
+        if State.AutoSaveConfig and key ~= "DiagnosticTest" then
             SaveConfig()
         end
     end)
@@ -3502,25 +3421,9 @@ PlayerTab:CreateButton("Use Nearby Syringe", function()
 end)
 
 -- FARM TAB
-FarmTab:CreateSection("Golden Egg Launcher Auto Farm", Assets.Sections.Troll)
-EggFarmStatusPara = FarmTab:CreateParagraph("Egg Farm Status", "Idle. Toggle ON to continuously follow road until found or stopped.")
-EggFarmToggle = bindToggle(FarmTab, "Auto Farm Golden Egg Launcher (Continuous)", "EggAutoFarm", function(on)
-    if on then
-        task.spawn(RunGoldenEggAutoFarm)
-    end
-end)
-bindToggle(FarmTab, "Return to Start on Manual Stop", "EggFarmReturn")
-FarmTab:CreateButton("Quick Scan Loaded Map Now", function()
-    local obj, part = findGoldenEggInWorkspace()
-    if obj and part then
-        setEggFarmStatus("Done: FOUND! Golden Egg Launcher")
-        MetanHub:Notify("EGG FARM", "Done: FOUND! Golden Egg Launcher", 4.0)
-        print("[EGG FARM] Done: FOUND at", part.Position)
-    else
-        setEggFarmStatus("Done: Not Found (Loaded area)")
-        MetanHub:Notify("EGG FARM", "Done: Not Found", 3.5)
-        print("[EGG FARM] Done: Not Found")
-    end
+FarmTab:CreateSection("Chunk Preloader", Assets.Tabs.Farm)
+FarmTab:CreateButton("Preload Chunks & Buildings Ahead", function()
+    PreloadChunksAhead()
 end)
 
 FarmTab:CreateSection("Auto Collect", Assets.Tabs.Farm)
@@ -3577,17 +3480,6 @@ TeleportTab:CreateButton("TP to Nearest Car", function()
         MetanHub:Notify("TELEPORT", "Teleported to Car.", 2.0)
     else
         MetanHub:Notify("TELEPORT", "No Car found.", 2.0)
-    end
-end)
-TeleportTab:CreateButton("TP to Golden Egg Launcher", function()
-    local _, _, hrp = getChar()
-    if not hrp then return end
-    local obj, part = findGoldenEggInWorkspace()
-    if obj and part then
-        hrp.CFrame = part.CFrame + Vector3.new(0, 4, 0)
-        MetanHub:Notify("TELEPORT", "Teleported to Egg Launcher.", 2.0)
-    else
-        MetanHub:Notify("TELEPORT", "Golden Egg Launcher not found.", 2.0)
     end
 end)
 TeleportTab:CreateButton("TP to Nearest Rare Item", function()
